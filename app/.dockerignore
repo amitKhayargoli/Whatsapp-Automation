@@ -1,0 +1,7 @@
+.venv
+__pycache__
+app.db
+uploads
+.env
+whatsapp-spa-salon.zip
+tests

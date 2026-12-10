@@ -1,0 +1,32 @@
+# Render Blueprint — WhatsApp spa/salon booking bot (Phase 1)
+# Deploy: Render dashboard -> New -> Blueprint -> connect the GitHub repo
+# containing this file. Secrets are NOT in this file: Render prompts for
+# the sync:false values during setup (copy them from your local .env).
+services:
+  - type: web
+    name: whatsapp-spa-salon
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DASHBOARD_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: PHONE_NUMBER_ID
+        sync: false
+      - key: WEBHOOK_VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_BUSINESS_ACCOUNT_ID
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      # PUBLIC_BASE_URL: set after first deploy to https://<service>.onrender.com
+      - key: PUBLIC_BASE_URL
+        sync: false
