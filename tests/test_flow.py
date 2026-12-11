@@ -17,6 +17,7 @@ os.environ["WHATSAPP_TOKEN"] = ""
 os.environ["PHONE_NUMBER_ID"] = ""
 os.environ["TWILIO_ACCOUNT_SID"] = ""
 os.environ["TWILIO_AUTH_TOKEN"] = ""
+os.environ["TWILIO_SEND_VIA_API"] = ""
 os.environ["WEBHOOK_VERIFY_TOKEN"] = "test-verify"
 os.environ["DASHBOARD_PASSWORD"] = "test-pass"
 # Photo uploads: local storage into a throwaway dir, no Cloudinary.
@@ -435,12 +436,30 @@ def main():
                            "whatsapp-spa-salon/demo-spa/abc.jpg")
 
         # --- Twilio WhatsApp Sandbox adapter (numbered text menus) ---
+        # Replies must come back as TwiML in the webhook response: trial
+        # accounts cannot send free-form WhatsApp via the REST API
+        # (Twilio error 21654 "ContentSid Required").
+        import xml.etree.ElementTree as _ET
+
+        def twiml_messages(r):
+            """Parse a TwiML response -> [(body, media_url), ...]."""
+            root = _ET.fromstring(r.text)
+            assert root.tag == "Response", r.text
+            out = []
+            for msg in root.findall("Message"):
+                body_el = msg.find("Body")
+                media_el = msg.find("Media")
+                out.append((body_el.text if body_el is not None else "",
+                            media_el.text if media_el is not None else None))
+            return out
+
         def twilio_post(phone, body, **extra):
             form = {"From": f"whatsapp:+{phone}", "To": "whatsapp:+14155238886",
                     "Body": body, "ProfileName": "Twilio Tester", **extra}
             r = client.post("/twilio/webhook", data=form)
             assert r.status_code == 200, r.text
-            assert "<Response></Response>" in r.text
+            assert r.headers["content-type"].startswith("application/xml"), \
+                r.headers
             return r
 
         def twilio_outbox(phone):
@@ -451,13 +470,13 @@ def main():
             """Reply with the number shown for reply_id in the last menu."""
             pending = db.get_twilio_pending(spa["id"], phone)
             assert reply_id in pending, (reply_id, pending)
-            twilio_post(phone, str(pending.index(reply_id) + 1))
+            return twilio_post(phone, str(pending.index(reply_id) + 1))
 
         check("health reports twilio mock mode",
               client.get("/health").json()["twilio_mode"] == "mock")
 
         tphone = "9779800000010"
-        twilio_post(tphone, "hi")
+        r = twilio_post(tphone, "hi")
         greet = twilio_outbox(tphone)[-1]
         check("twilio greeting is a numbered text menu",
               "Reply with a number:" in greet["body"]
@@ -465,44 +484,70 @@ def main():
               and "2) Book Appointment" in greet["body"]
               and "3) Location & Hours" in greet["body"]
               and greet["options"] == ["btn:services", "btn:book", "btn:info"])
+        greet_twiml = twiml_messages(r)
+        check("twilio greeting returned as TwiML message",
+              len(greet_twiml) == 1
+              and "Reply with a number:" in greet_twiml[0][0]
+              and "1) View Services" in greet_twiml[0][0]
+              and greet_twiml[0][1] is None)
 
-        pick(tphone, "btn:services")
+        r = pick(tphone, "btn:services")
         check("twilio numeric reply opens categories",
               "pick a category" in twilio_outbox(tphone)[-1]["body"]
               and f"cat:{massage['id']}" in db.get_twilio_pending(spa["id"], tphone))
+        check("twilio categories returned as TwiML",
+              any("pick a category" in b for b, _m in twiml_messages(r)))
 
-        pick(tphone, f"cat:{massage['id']}")
+        r = pick(tphone, f"cat:{massage['id']}")
         svc_menu = twilio_outbox(tphone)[-1]["body"]
         check("twilio service menu shows names and prices",
               "Relaxing Massage 60 min" in svc_menu
               and "NPR 3,400" in svc_menu)
+        check("twilio service menu returned as TwiML",
+              any("Relaxing Massage 60 min" in b and "NPR 3,400" in b
+                  for b, _m in twiml_messages(r)))
 
-        pick(tphone, f"svc:{relaxing60['id']}")
+        r = pick(tphone, f"svc:{relaxing60['id']}")
         media = [p for p in twilio_outbox(tphone) if p.get("media_url")]
         check("twilio service card sends photo as media message",
               len(media) == 1
               and media[0]["media_url"] == "https://example.com/spa/relaxing.jpg"
               and "Relaxing Massage 60 min" in media[0]["body"])
+        card_twiml = twiml_messages(r)
+        check("twilio service card TwiML has Media then book menu",
+              len(card_twiml) == 2
+              and card_twiml[0][1] == "https://example.com/spa/relaxing.jpg"
+              and "Relaxing Massage 60 min" in card_twiml[0][0]
+              and "1) Book this" in card_twiml[1][0])
         check("twilio book menu follows the photo",
               db.get_twilio_pending(spa["id"], tphone)
               == [f"book:{relaxing60['id']}", "btn:services"])
 
-        pick(tphone, f"book:{relaxing60['id']}")
+        r = pick(tphone, f"book:{relaxing60['id']}")
         date_options = db.get_twilio_pending(spa["id"], tphone)
         check("twilio date menu has 7 days", len(date_options) == 7)
+        check("twilio date menu returned as TwiML",
+              any("Which day works for you?" in b
+                  for b, _m in twiml_messages(r)))
         tdate = flow.available_dates(spa)[1]
-        pick(tphone, f"date:{tdate.isoformat()}")
+        r = pick(tphone, f"date:{tdate.isoformat()}")
         time_options = db.get_twilio_pending(spa["id"], tphone)
         check("twilio time menu lists slots",
               len(time_options) >= 5
               and all(o.startswith("time:") for o in time_options))
+        check("twilio time menu returned as TwiML",
+              any("Available times" in b for b, _m in twiml_messages(r)))
         ttime = time_options[0].split(":", 1)[1]
-        pick(tphone, f"time:{ttime}")
+        r = pick(tphone, f"time:{ttime}")
         check("twilio staff menu offered",
               "preference" in twilio_outbox(tphone)[-1]["body"])
-        pick(tphone, "staff:Sita")
+        check("twilio staff menu returned as TwiML",
+              any("preference" in b for b, _m in twiml_messages(r)))
+        r = pick(tphone, "staff:Sita")
         check("twilio confirmation sent as text",
               any("booked at" in p["body"] for p in twilio_outbox(tphone)))
+        check("twilio confirmation returned as TwiML",
+              any("booked at" in b for b, _m in twiml_messages(r)))
         tbookings = [b for b in db.list_bookings(spa["id"], "2000-01-01")
                      if b["phone"] == tphone]
         check("twilio booking saved in DB",
@@ -524,9 +569,45 @@ def main():
 
         # ButtonPayload (content-template reply) maps straight to flow id
         tphone3 = "9779800000012"
-        twilio_post(tphone3, "View Services", ButtonPayload="btn:services")
+        r = twilio_post(tphone3, "View Services", ButtonPayload="btn:services")
         check("twilio ButtonPayload opens categories",
-              "pick a category" in twilio_outbox(tphone3)[-1]["body"])
+              "pick a category" in twilio_outbox(tphone3)[-1]["body"]
+              and any("pick a category" in b for b, _m in twiml_messages(r)))
+
+        # TwiML XML escaping: &, <, > in body/media must not break parsing
+        esc = twilio_adapter.build_twiml([
+            {"body": "Fish & Chips <NPR 500>", "media_url": None},
+            {"body": "", "media_url": "https://example.com/a.jpg?x=1&y=2"},
+        ])
+        esc_msgs = twiml_messages(type("R", (), {"text": esc})())
+        check("twilio TwiML escapes XML special chars",
+              esc_msgs[0][0] == "Fish & Chips <NPR 500>"
+              and esc_msgs[1] == ("", "https://example.com/a.jpg?x=1&y=2"))
+
+        # TWILIO_SEND_VIA_API=1 (upgraded accounts): REST API send,
+        # empty TwiML response. Mocked transport, fake credentials.
+        import httpx as _httpx
+        api_calls = []
+
+        def fake_twilio_api(request):
+            api_calls.append(request)
+            return _httpx.Response(201, json={"sid": "SM-test"})
+
+        config.TWILIO_ACCOUNT_SID = "AC-test"
+        config.TWILIO_AUTH_TOKEN = "test-auth-token"
+        config.TWILIO_SEND_VIA_API = True
+        twilio_adapter._transport = _httpx.MockTransport(fake_twilio_api)
+        try:
+            r = twilio_post("9779800000013", "hi")
+            check("twilio API mode sends via REST, TwiML empty",
+                  twiml_messages(r) == []
+                  and len(api_calls) == 1
+                  and b"Reply+with+a+number" in api_calls[0].content)
+        finally:
+            twilio_adapter._transport = None
+            config.TWILIO_SEND_VIA_API = False
+            config.TWILIO_ACCOUNT_SID = ""
+            config.TWILIO_AUTH_TOKEN = ""
 
         # signature validation helper (off by default in sandbox)
         import base64 as _b64

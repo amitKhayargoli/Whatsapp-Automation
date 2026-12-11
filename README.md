@@ -138,6 +138,16 @@ because sandbox buttons need pre-approved content templates. Service
 photos are sent as media messages. Without Twilio credentials it runs in
 mock mode (outbox only), like Meta mode.
 
+**Replies are delivered as TwiML in the webhook response** — one
+`<Message>` per flow message, `<Media>` for photos. This matters:
+Limited trial accounts **cannot send free-form WhatsApp via the REST
+API** (Twilio error **21654 "ContentSid Required"** — only pre-approved
+templates), so API sends silently fail on trial and the customer gets
+no reply. TwiML replies to an inbound message work on trial. After
+**upgrading** the Twilio account, free-form API sends unlock; set
+`TWILIO_SEND_VIA_API=1` to switch delivery to the REST API (webhook
+response is then an empty `<Response>`). Leave it unset on trial.
+
 ### Amit's steps: free Twilio sandbox
 
 1. Create a free account at twilio.com (no card needed for the sandbox).

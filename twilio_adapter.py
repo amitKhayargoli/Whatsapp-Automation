@@ -9,8 +9,12 @@ Differences from Meta Cloud API:
   are rendered as numbered text ("Reply with a number: 1) ... 2) ...") and
   the pending option ids are remembered per customer; a numeric reply maps
   back to the same flow reply id the Meta buttons would have sent.
-- Outbound: Twilio REST API with basic auth, or mock outbox when no
-  credentials are set (same as Meta mock mode).
+- Outbound: TwiML in the webhook HTTP response (one <Message> per flow
+  message, <Media> for photos). Limited trial accounts cannot send
+  free-form WhatsApp via the REST API (error 21654 "ContentSid Required"
+  — pre-approved templates only), but TwiML replies to an inbound message
+  work on trial. Set TWILIO_SEND_VIA_API=1 on an upgraded account to send
+  via the REST API instead. Mock outbox recording happens either way.
 
 Sandbox limits: only numbers that sent "join <code>" can chat, sessions last
 72 hours, and the sender is Twilio's shared sandbox number. Testing only —
@@ -19,6 +23,8 @@ never for real clients.
 import base64
 import hashlib
 import hmac
+import re
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 
@@ -45,11 +51,53 @@ def validate_signature(url: str, form: dict, signature: str) -> bool:
     return hmac.compare_digest(expected, signature)
 
 
+EMPTY_TWIML = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<Response></Response>')
+
+# Twilio caps a TwiML response at ~10 verbs; a flow turn emits at most
+# ~7 messages (info text + gallery photos + menu), so this never bites
+# in practice — it only guards against a pathological config.
+MAX_TWIML_MESSAGES = 10
+
+_INVALID_XML = re.compile(
+    "[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _xml_text(value) -> str:
+    return xml_escape(_INVALID_XML.sub("", str(value or "")))
+
+
+def build_twiml(messages) -> str:
+    """messages: list of {"body": str, "media_url": str|None} collected
+    during one webhook turn -> TwiML with one <Message> per item."""
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>', "<Response>"]
+    for msg in messages[:MAX_TWIML_MESSAGES]:
+        body = msg.get("body") or ""
+        media_url = msg.get("media_url") or ""
+        if not body and not media_url:
+            continue
+        parts.append("<Message>")
+        if body:
+            parts.append(f"<Body>{_xml_text(body)}</Body>")
+        if media_url:
+            parts.append(f"<Media>{_xml_text(media_url)}</Media>")
+        parts.append("</Message>")
+    parts.append("</Response>")
+    return "".join(parts)
+
+
 class TwilioSender:
-    """Same send_* interface as whatsapp.py, rendered for Twilio sandbox."""
+    """Same send_* interface as whatsapp.py, rendered for Twilio sandbox.
+
+    Default delivery is TwiML: messages are collected in self.messages
+    during the webhook turn and returned in the HTTP response. With
+    TWILIO_SEND_VIA_API=1 (upgraded accounts only) they go out via the
+    REST API instead and the TwiML response is empty.
+    """
 
     def __init__(self):
         self.menu_sent = False  # did this turn end with a numbered menu?
+        self.messages = []  # collected for the TwiML response
 
     # -- low-level send ------------------------------------------------------
     def _send(self, business_id, to_phone, body, media_url=None, options=None):
@@ -59,6 +107,13 @@ class TwilioSender:
             payload["media_url"] = media_url
         if options:
             payload["options"] = options
+        if not config.TWILIO_SEND_VIA_API:
+            self.messages.append({"body": body, "media_url": media_url})
+            mode = "twiml" if twilio_mode() == "live" else "mock"
+            if mode == "mock":
+                print(f"[twilio:mock] -> {to_phone}: {body[:300]}")
+            db.record_outbox(business_id, to_phone, payload, mode)
+            return mode
         if twilio_mode() == "live":
             sender = config.TWILIO_WHATSAPP_FROM or "+14155238886"
             if not sender.startswith("whatsapp:"):
@@ -124,12 +179,16 @@ class TwilioSender:
         return self._send_menu(business_id, to_phone, body, options)
 
 
-def handle_twilio_message(form: dict) -> None:
-    """Route one Twilio sandbox webhook form post into the flow engine."""
+def handle_twilio_message(form: dict) -> str:
+    """Route one Twilio sandbox webhook form post into the flow engine.
+
+    Returns the TwiML for the webhook HTTP response: the flow's replies
+    as <Message> elements (empty <Response> when sending via REST API
+    or when there is nothing to reply to)."""
     from_raw = form.get("From", "")
     phone = from_raw.removeprefix("whatsapp:").lstrip("+").strip()
     if not phone:
-        return
+        return EMPTY_TWIML
     name = form.get("ProfileName", "") or ""
     body = (form.get("Body") or "").strip()
     # Content-template replies carry the flow id directly.
@@ -139,7 +198,7 @@ def handle_twilio_message(form: dict) -> None:
     # fallback the Meta webhook uses.
     business = db.first_business()
     if business is None:
-        return
+        return EMPTY_TWIML
 
     if not reply_id and body.isdigit():
         pending = db.get_twilio_pending(business["id"], phone)
@@ -158,3 +217,4 @@ def handle_twilio_message(form: dict) -> None:
         # Turn ended without a menu (e.g. booking confirmation): stale
         # numbers must not re-trigger the previous step.
         db.clear_twilio_pending(business["id"], phone)
+    return build_twiml(sender.messages)

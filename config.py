@@ -51,3 +51,8 @@ TWILIO_WHATSAPP_FROM = os.environ.get("TWILIO_WHATSAPP_FROM", "+14155238886")
 # Set to "1" to verify X-Twilio-Signature on the webhook (recommended once
 # live; default off to keep sandbox setup friction-free).
 TWILIO_VALIDATE_SIGNATURE = os.environ.get("TWILIO_VALIDATE_SIGNATURE", "") == "1"
+# Replies are delivered as TwiML in the webhook response by default:
+# Limited trial accounts cannot send free-form WhatsApp via the REST API
+# (Twilio error 21654 "ContentSid Required" — templates only). Set to "1"
+# only on an upgraded account to send via the REST API instead.
+TWILIO_SEND_VIA_API = os.environ.get("TWILIO_SEND_VIA_API", "") == "1"

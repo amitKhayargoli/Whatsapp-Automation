@@ -95,15 +95,16 @@ async def receive_webhook(request: Request):
 @app.post("/twilio/webhook")
 async def receive_twilio_webhook(request: Request):
     """Twilio WhatsApp Sandbox webhook (form-encoded). Testing only —
-    see twilio_adapter.py. Replies go out via the Twilio REST API (or the
-    mock outbox), so the TwiML response itself is empty."""
+    see twilio_adapter.py. Replies are returned as TwiML <Message>
+    elements in this HTTP response: Limited trial accounts cannot send
+    free-form WhatsApp via the REST API (error 21654), but TwiML replies
+    work. TWILIO_SEND_VIA_API=1 (upgraded accounts) switches delivery to
+    the REST API and this response is then an empty <Response>."""
     form = {k: str(v) for k, v in (await request.form()).items()}
     if config.TWILIO_VALIDATE_SIGNATURE and config.TWILIO_AUTH_TOKEN:
         signature = request.headers.get("x-twilio-signature", "")
         if not twilio_adapter.validate_signature(str(request.url), form,
                                                  signature):
             return PlainTextResponse("invalid signature", status_code=403)
-    twilio_adapter.handle_twilio_message(form)
-    return Response(content='<?xml version="1.0" encoding="UTF-8"?>'
-                            '<Response></Response>',
-                    media_type="application/xml")
+    twiml = twilio_adapter.handle_twilio_message(form)
+    return Response(content=twiml, media_type="application/xml")
