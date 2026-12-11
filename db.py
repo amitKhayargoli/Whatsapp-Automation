@@ -82,6 +82,13 @@ CREATE TABLE IF NOT EXISTS leads (
     converted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS twilio_pending (
+    business_id INTEGER NOT NULL,
+    phone TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '[]',  -- ordered flow reply ids for numeric replies
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (business_id, phone)
+);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     business_id INTEGER,
@@ -352,3 +359,32 @@ def list_outbox(to_phone: str = None):
     for r in rows:
         r["payload"] = json.loads(r["payload_json"])
     return rows
+
+
+# --- Twilio pending menu options ----------------------------------------------
+
+def set_twilio_pending(business_id: int, phone: str, option_ids: list) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO twilio_pending (business_id, phone, options_json, updated_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(business_id, phone) DO UPDATE SET"
+            " options_json = excluded.options_json,"
+            " updated_at = excluded.updated_at",
+            (business_id, phone, json.dumps(option_ids), now_iso()))
+
+
+def get_twilio_pending(business_id: int, phone: str) -> list:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT options_json FROM twilio_pending"
+            " WHERE business_id = ? AND phone = ?",
+            (business_id, phone)).fetchone()
+    return json.loads(row["options_json"]) if row else []
+
+
+def clear_twilio_pending(business_id: int, phone: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "DELETE FROM twilio_pending WHERE business_id = ? AND phone = ?",
+            (business_id, phone))

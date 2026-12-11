@@ -9,12 +9,23 @@ date:YYYY-MM-DD, time:HH:MM, staff:{name}. Plain text resets to greeting
 (or jumps to services if it mentions menu/price/book).
 """
 import json
+from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import config
 import db
 import whatsapp
+
+# Transport: Meta Cloud API (whatsapp.py) by default; the Twilio adapter
+# swaps in its own sender (numbered text menus) per request. Both expose
+# send_text / send_image / send_buttons / send_list with the same shapes.
+_sender_var = ContextVar("flow_sender", default=whatsapp)
+
+
+def _sender():
+    return _sender_var.get()
+
 
 PAGE_SIZE = 9  # Meta list cap is 10 rows; keep one row for "More"
 GALLERY_MAX = 5  # photos sent after Location & Hours
@@ -104,7 +115,7 @@ def slot_still_free(business: dict, on_date: date, hhmm: str, duration_min: int)
 def _send_greeting(business, phone):
     body = (f"{business['greeting']}\n\n"
             f"How can we help you today?")
-    whatsapp.send_buttons(business["id"], phone, body, [
+    _sender().send_buttons(business["id"], phone, body, [
         ("btn:services", "View Services"),
         ("btn:book", "Book Appointment"),
         ("btn:info", "Location & Hours"),
@@ -125,19 +136,19 @@ def _send_info(business, phone):
     info_extra = (business.get("info_extra") or "").strip()
     if info_extra:
         body += f"\n\n{info_extra}"
-    whatsapp.send_text(business["id"], phone, body)
+    _sender().send_text(business["id"], phone, body)
     # Gallery: WhatsApp reply buttons cap at 3, so photos ride along with
     # Location & Hours instead of a 4th greeting button.
     photos = [s for s in db.list_services(business["id"])
               if (s.get("photo_url") or "").strip()][:GALLERY_MAX]
     if photos:
-        whatsapp.send_text(business["id"], phone, "📸 A look at our services:")
+        _sender().send_text(business["id"], phone, "📸 A look at our services:")
         for s in photos:
-            whatsapp.send_image(
+            _sender().send_image(
                 business["id"], phone, s["photo_url"].strip(),
                 caption=f"*{s['name']}* — {_fmt_price(s['price_npr'])}"
                         f" · {s['duration_min']} min")
-    whatsapp.send_buttons(business["id"], phone, "How can we help you today?", [
+    _sender().send_buttons(business["id"], phone, "How can we help you today?", [
         ("btn:services", "View Services"),
         ("btn:book", "Book Appointment"),
     ])
@@ -149,7 +160,7 @@ def _send_paged_list(business, phone, body, button_label, rows, more_id_prefix,
     if offset + PAGE_SIZE < len(rows):
         page = page + [(f"{more_id_prefix}:{offset + PAGE_SIZE}",
                         "More options ➡️", "See the rest")]
-    whatsapp.send_list(business["id"], phone, body, button_label, page,
+    _sender().send_list(business["id"], phone, body, button_label, page,
                        section_title=section_title)
 
 
@@ -160,7 +171,7 @@ def _send_categories(business, phone, name, heading):
     for cat in categories:
         count = len(db.list_services(business["id"], cat["id"]))
         rows.append((f"cat:{cat['id']}", cat["name"], f"{count} services"))
-    whatsapp.send_list(business["id"], phone, heading, "Choose category",
+    _sender().send_list(business["id"], phone, heading, "Choose category",
                        rows, section_title="Categories")
 
 
@@ -194,9 +205,9 @@ def _send_service_card(business, phone, name, service_id):
         # Image first (caption carries the details), then the buttons —
         # WhatsApp button messages can't carry an image header via this API
         # shape without a media upload, so two messages it is.
-        whatsapp.send_image(business["id"], phone, photo_url, caption=body)
+        _sender().send_image(business["id"], phone, photo_url, caption=body)
         body = f"Book *{service['name']}*?"
-    whatsapp.send_buttons(business["id"], phone, body, [
+    _sender().send_buttons(business["id"], phone, body, [
         (f"book:{service['id']}", "Book this"),
         ("btn:services", "All Services"),
     ])
@@ -212,7 +223,7 @@ def _send_dates(business, phone, service):
         elif d == today + timedelta(days=1):
             label = f"Tomorrow, {label}"
         rows.append((f"date:{d.isoformat()}", label, ""))
-    whatsapp.send_list(
+    _sender().send_list(
         business["id"], phone,
         f"*{service['name']}* ({_fmt_price(service['price_npr'])})\n"
         f"Which day works for you?",
@@ -222,7 +233,7 @@ def _send_dates(business, phone, service):
 def _send_times(business, phone, service, on_date, offset=0):
     slots = available_slots(business, on_date, service["duration_min"])
     if not slots:
-        whatsapp.send_buttons(
+        _sender().send_buttons(
             business["id"], phone,
             f"Sorry, we're fully booked on {on_date.strftime('%a %d %b')}. "
             f"Please pick another day.",
@@ -241,7 +252,7 @@ def _send_times(business, phone, service, on_date, offset=0):
 def _send_staff(business, phone):
     staff = _staff_list(business)
     rows = [(f"staff:{s}", s, "") for s in staff]
-    whatsapp.send_list(business["id"], phone,
+    _sender().send_list(business["id"], phone,
                        "Any preference for who serves you?",
                        "Choose", rows, section_title="Staff")
 
@@ -251,7 +262,7 @@ def _confirm_booking(business, phone, name, context, staff_choice):
     on_date = date.fromisoformat(context["date"])
     hhmm = context["time"]
     if not slot_still_free(business, on_date, hhmm, service["duration_min"]):
-        whatsapp.send_text(
+        _sender().send_text(
             business["id"], phone,
             "Sorry — that time was just taken. Let me show you what's still free.")
         _send_times(business, phone, service, on_date)
@@ -260,7 +271,7 @@ def _confirm_booking(business, phone, name, context, staff_choice):
     db.create_booking(business["id"], phone, name, service,
                       context["date"], hhmm, staff)
     db.mark_lead_converted(business["id"], phone)
-    whatsapp.send_text(business["id"], phone,
+    _sender().send_text(business["id"], phone,
                        _render_confirmation(business, service, on_date, hhmm,
                                             name, staff))
     return {"state": "start", "context": {}}
@@ -292,7 +303,17 @@ def _render_confirmation(business, service, on_date, hhmm, name, staff) -> str:
 # --- entry point ----------------------------------------------------------------
 
 def handle_message(business: dict, phone: str, name: str,
-                   reply_id: str = None, text: str = None) -> None:
+                   reply_id: str = None, text: str = None,
+                   sender=None) -> None:
+    token = _sender_var.set(sender or whatsapp)
+    try:
+        _handle_message(business, phone, name, reply_id=reply_id, text=text)
+    finally:
+        _sender_var.reset(token)
+
+
+def _handle_message(business: dict, phone: str, name: str,
+                    reply_id: str = None, text: str = None) -> None:
     db.upsert_customer(business["id"], phone, name)
     conv = db.get_conversation(business["id"], phone)
     state, context = conv["state"], dict(conv["context"])

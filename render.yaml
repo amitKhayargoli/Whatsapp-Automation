@@ -27,6 +27,12 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_WHATSAPP_FROM
+        sync: false
       # PUBLIC_BASE_URL: set after first deploy to https://<service>.onrender.com
       - key: PUBLIC_BASE_URL
         sync: false

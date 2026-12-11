@@ -42,3 +42,12 @@ UPLOADS_DIR = os.environ.get("UPLOADS_DIR", str(BASE_DIR / "uploads"))
 # Public origin of this app when deployed (e.g. https://bookings.example.com).
 # Only needed for local photo storage so WhatsApp can fetch the image URL.
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "")
+
+# Twilio WhatsApp Sandbox (testing only, while Meta verification is pending).
+# Leave SID/token blank for mock mode. Sandbox sender is usually +14155238886.
+TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_WHATSAPP_FROM = os.environ.get("TWILIO_WHATSAPP_FROM", "+14155238886")
+# Set to "1" to verify X-Twilio-Signature on the webhook (recommended once
+# live; default off to keep sandbox setup friction-free).
+TWILIO_VALIDATE_SIGNATURE = os.environ.get("TWILIO_VALIDATE_SIGNATURE", "") == "1"

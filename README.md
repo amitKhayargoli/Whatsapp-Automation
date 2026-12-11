@@ -127,6 +127,46 @@ Uploading works in two modes, chosen automatically by `.env`
    appear in your Cloudinary Media Library under
    `whatsapp-spa-salon/{business}`.
 
+## Twilio Sandbox testing (while Meta verification is pending)
+
+Meta locked the business account until business verification completes
+(error 131031), so the same flow can be tested end-to-end through Twilio's
+free WhatsApp Sandbox. The adapter (`twilio_adapter.py`, `POST
+/twilio/webhook`) reuses the identical flow engine and demo spa config;
+menus render as numbered text ("Reply with a number: 1) View Services …")
+because sandbox buttons need pre-approved content templates. Service
+photos are sent as media messages. Without Twilio credentials it runs in
+mock mode (outbox only), like Meta mode.
+
+### Amit's steps: free Twilio sandbox
+
+1. Create a free account at twilio.com (no card needed for the sandbox).
+2. Console → **Messaging → Try it out → Send a WhatsApp message**. Note the
+   sandbox number (usually **+1 415 523 8886**) and your join code
+   (looks like `join two-words`).
+3. From your phone's WhatsApp, send that exact `join <code>` message to the
+   sandbox number. Wait for Twilio's confirmation reply.
+4. On the same sandbox page, under **Sandbox settings**, set
+   "When a message comes in" to
+   `https://whatsapp-spa-salon.onrender.com/twilio/webhook` with method
+   **POST**, and save.
+5. Copy **Account SID** and **Auth Token** from the Twilio Console home
+   page into Render → Environment (`TWILIO_ACCOUNT_SID`,
+   `TWILIO_AUTH_TOKEN`; `TWILIO_WHATSAPP_FROM=+14155238886`) and your local
+   `.env`. Never paste them in chat or commit them. Render redeploys;
+   check `/health` shows `"twilio_mode": "live"`.
+6. Message the sandbox number **hi** from your phone — the bot replies with
+   the spa greeting as a numbered menu. Reply with numbers to walk the
+   whole booking flow.
+
+Sandbox limits: only numbers that sent the join code can chat, each join
+lasts 72 hours (re-send the join code to renew), and the sender is
+Twilio's shared number with a sandbox banner. Testing only — never for
+real clients. Optional hardening: set `TWILIO_VALIDATE_SIGNATURE=1` to
+verify Twilio's `X-Twilio-Signature` header on the webhook (default off
+for sandbox setup ease).
+
+
 ## Connect a real WhatsApp number (later — Amit's steps)
 
 1. Create a Meta developer account at developers.facebook.com and a Meta
@@ -172,7 +212,8 @@ Set a strong `DASHBOARD_PASSWORD` and `SESSION_SECRET` in production.
 
 | File | What it does |
 |---|---|
-| `main.py` | FastAPI app: `GET/POST /webhook`, `/health`, dashboard routes |
+| `main.py` | FastAPI app: `GET/POST /webhook`, `POST /twilio/webhook`, `/health`, dashboard routes |
+| `twilio_adapter.py` | Twilio Sandbox sender (numbered text menus) + webhook routing into the flow |
 | `flow.py` | Conversation engine (config-driven), slot/date logic, double-booking guard |
 | `whatsapp.py` | Outbound sender: Graph API when env tokens set, mock outbox otherwise |
 | `storage.py` | Service photo uploads: Cloudinary when configured, local `uploads/` otherwise |

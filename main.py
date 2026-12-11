@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 import config
@@ -14,6 +14,7 @@ import dashboard
 import db
 import flow
 import storage
+import twilio_adapter
 from seed import seed_demo_data
 
 
@@ -39,7 +40,8 @@ def health():
     return {"status": "ok",
             "whatsapp_mode": "live" if (config.WHATSAPP_TOKEN
                                         and config.PHONE_NUMBER_ID) else "mock",
-            "photo_storage": storage.storage_mode()}
+            "photo_storage": storage.storage_mode(),
+            "twilio_mode": twilio_adapter.twilio_mode()}
 
 
 @app.get("/webhook")
@@ -88,3 +90,20 @@ async def receive_webhook(request: Request):
                 flow.handle_message(business, phone, name,
                                     reply_id=reply_id, text=text)
     return {"status": "ok"}
+
+
+@app.post("/twilio/webhook")
+async def receive_twilio_webhook(request: Request):
+    """Twilio WhatsApp Sandbox webhook (form-encoded). Testing only —
+    see twilio_adapter.py. Replies go out via the Twilio REST API (or the
+    mock outbox), so the TwiML response itself is empty."""
+    form = {k: str(v) for k, v in (await request.form()).items()}
+    if config.TWILIO_VALIDATE_SIGNATURE and config.TWILIO_AUTH_TOKEN:
+        signature = request.headers.get("x-twilio-signature", "")
+        if not twilio_adapter.validate_signature(str(request.url), form,
+                                                 signature):
+            return PlainTextResponse("invalid signature", status_code=403)
+    twilio_adapter.handle_twilio_message(form)
+    return Response(content='<?xml version="1.0" encoding="UTF-8"?>'
+                            '<Response></Response>',
+                    media_type="application/xml")

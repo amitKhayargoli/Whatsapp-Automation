@@ -11,8 +11,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ["DATABASE_PATH"] = tempfile.mktemp(suffix="-test.db")
-os.environ.pop("WHATSAPP_TOKEN", None)       # force mock mode
-os.environ.pop("PHONE_NUMBER_ID", None)
+# Force mock modes. Set to "" rather than popping: config._load_dotenv()
+# uses setdefault, so a real .env would otherwise refill popped keys.
+os.environ["WHATSAPP_TOKEN"] = ""
+os.environ["PHONE_NUMBER_ID"] = ""
+os.environ["TWILIO_ACCOUNT_SID"] = ""
+os.environ["TWILIO_AUTH_TOKEN"] = ""
 os.environ["WEBHOOK_VERIFY_TOKEN"] = "test-verify"
 os.environ["DASHBOARD_PASSWORD"] = "test-pass"
 # Photo uploads: local storage into a throwaway dir, no Cloudinary.
@@ -20,7 +24,7 @@ UPLOADS_TMP = tempfile.mkdtemp(suffix="-uploads")
 os.environ["UPLOADS_DIR"] = UPLOADS_TMP
 for _k in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY",
            "CLOUDINARY_API_SECRET", "PUBLIC_BASE_URL"):
-    os.environ.pop(_k, None)
+    os.environ[_k] = ""
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -28,6 +32,7 @@ import config  # noqa: E402
 import db  # noqa: E402
 import flow  # noqa: E402
 import storage  # noqa: E402
+import twilio_adapter  # noqa: E402
 from main import app  # noqa: E402
 
 FAILURES = []
@@ -428,6 +433,119 @@ def main():
               cloud_url == "https://res.cloudinary.com/testcloud/image/"
                            "upload/w_1200,c_limit,q_auto,f_auto/v123/"
                            "whatsapp-spa-salon/demo-spa/abc.jpg")
+
+        # --- Twilio WhatsApp Sandbox adapter (numbered text menus) ---
+        def twilio_post(phone, body, **extra):
+            form = {"From": f"whatsapp:+{phone}", "To": "whatsapp:+14155238886",
+                    "Body": body, "ProfileName": "Twilio Tester", **extra}
+            r = client.post("/twilio/webhook", data=form)
+            assert r.status_code == 200, r.text
+            assert "<Response></Response>" in r.text
+            return r
+
+        def twilio_outbox(phone):
+            return [row["payload"] for row in db.list_outbox(phone)
+                    if row["payload"].get("channel") == "twilio"]
+
+        def pick(phone, reply_id):
+            """Reply with the number shown for reply_id in the last menu."""
+            pending = db.get_twilio_pending(spa["id"], phone)
+            assert reply_id in pending, (reply_id, pending)
+            twilio_post(phone, str(pending.index(reply_id) + 1))
+
+        check("health reports twilio mock mode",
+              client.get("/health").json()["twilio_mode"] == "mock")
+
+        tphone = "9779800000010"
+        twilio_post(tphone, "hi")
+        greet = twilio_outbox(tphone)[-1]
+        check("twilio greeting is a numbered text menu",
+              "Reply with a number:" in greet["body"]
+              and "1) View Services" in greet["body"]
+              and "2) Book Appointment" in greet["body"]
+              and "3) Location & Hours" in greet["body"]
+              and greet["options"] == ["btn:services", "btn:book", "btn:info"])
+
+        pick(tphone, "btn:services")
+        check("twilio numeric reply opens categories",
+              "pick a category" in twilio_outbox(tphone)[-1]["body"]
+              and f"cat:{massage['id']}" in db.get_twilio_pending(spa["id"], tphone))
+
+        pick(tphone, f"cat:{massage['id']}")
+        svc_menu = twilio_outbox(tphone)[-1]["body"]
+        check("twilio service menu shows names and prices",
+              "Relaxing Massage 60 min" in svc_menu
+              and "NPR 3,400" in svc_menu)
+
+        pick(tphone, f"svc:{relaxing60['id']}")
+        media = [p for p in twilio_outbox(tphone) if p.get("media_url")]
+        check("twilio service card sends photo as media message",
+              len(media) == 1
+              and media[0]["media_url"] == "https://example.com/spa/relaxing.jpg"
+              and "Relaxing Massage 60 min" in media[0]["body"])
+        check("twilio book menu follows the photo",
+              db.get_twilio_pending(spa["id"], tphone)
+              == [f"book:{relaxing60['id']}", "btn:services"])
+
+        pick(tphone, f"book:{relaxing60['id']}")
+        date_options = db.get_twilio_pending(spa["id"], tphone)
+        check("twilio date menu has 7 days", len(date_options) == 7)
+        tdate = flow.available_dates(spa)[1]
+        pick(tphone, f"date:{tdate.isoformat()}")
+        time_options = db.get_twilio_pending(spa["id"], tphone)
+        check("twilio time menu lists slots",
+              len(time_options) >= 5
+              and all(o.startswith("time:") for o in time_options))
+        ttime = time_options[0].split(":", 1)[1]
+        pick(tphone, f"time:{ttime}")
+        check("twilio staff menu offered",
+              "preference" in twilio_outbox(tphone)[-1]["body"])
+        pick(tphone, "staff:Sita")
+        check("twilio confirmation sent as text",
+              any("booked at" in p["body"] for p in twilio_outbox(tphone)))
+        tbookings = [b for b in db.list_bookings(spa["id"], "2000-01-01")
+                     if b["phone"] == tphone]
+        check("twilio booking saved in DB",
+              len(tbookings) == 1
+              and tbookings[0]["service_name"] == "Relaxing Massage 60 min"
+              and tbookings[0]["date"] == tdate.isoformat()
+              and tbookings[0]["time"] == ttime
+              and tbookings[0]["staff"] == "Sita")
+        check("twilio pending options cleared after confirmation",
+              db.get_twilio_pending(spa["id"], tphone) == [])
+
+        # invalid numeric option resets to greeting
+        tphone2 = "9779800000011"
+        twilio_post(tphone2, "hi")
+        twilio_post(tphone2, "9")
+        check("twilio invalid option resets to greeting",
+              twilio_outbox(tphone2)[-1]["options"]
+              == ["btn:services", "btn:book", "btn:info"])
+
+        # ButtonPayload (content-template reply) maps straight to flow id
+        tphone3 = "9779800000012"
+        twilio_post(tphone3, "View Services", ButtonPayload="btn:services")
+        check("twilio ButtonPayload opens categories",
+              "pick a category" in twilio_outbox(tphone3)[-1]["body"])
+
+        # signature validation helper (off by default in sandbox)
+        import base64 as _b64
+        import hashlib as _hl
+        import hmac as _hm
+        config.TWILIO_AUTH_TOKEN = "test-auth-token"
+        try:
+            form = {"From": "whatsapp:+9779800000010", "Body": "hi"}
+            url = "https://example.com/twilio/webhook"
+            data = url + "".join(k + form[k] for k in sorted(form))
+            sig = _b64.b64encode(_hm.new(b"test-auth-token", data.encode(),
+                                         _hl.sha1).digest()).decode()
+            check("twilio signature validation accepts valid signature",
+                  twilio_adapter.validate_signature(url, form, sig))
+            check("twilio signature validation rejects bad signature",
+                  not twilio_adapter.validate_signature(url, form, "bogus"))
+        finally:
+            config.TWILIO_AUTH_TOKEN = ""
+
 
     print()
     if FAILURES:
